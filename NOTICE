@@ -1,0 +1,17 @@
+Claude Dive
+Copyright (c) 2026 Charles Dove
+
+Unofficial. Not affiliated with or endorsed by Anthropic, OpenAI or the DeskDive project.
+
+DeskDive
+Copyright (c) 2026 DeskDive contributors
+https://github.com/lymvista/DeskDive
+Screen capture, mouse, keyboard and confirmation. MIT OR Apache-2.0.
+Modified: see CHANGES.md and patches/deskdive.patch.
+DeskDive's own notice and licenses are in THIRD_PARTY_LICENSES/deskdive.
+
+Installed separately, and not included here: the Claude Agent SDK and Claude Code
+(Anthropic's terms), zod (MIT), faster-whisper (MIT), ffmpeg (LGPL or GPL).
+
+The character in assets/claude-dive.png is Claude Code's, and belongs to Anthropic. It is not
+covered by this project's licenses.

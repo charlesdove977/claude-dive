@@ -1,0 +1,1037 @@
+diff --git a/src/control/gate.rs b/src/control/gate.rs
+index e94d23a..abcd03a 100644
+--- a/src/control/gate.rs
++++ b/src/control/gate.rs
+@@ -1,3 +1,4 @@
++// Modified by the Claude Dive project (2026): the check before a confirmed action looks at the target, not every pixel.
+ //! Destructive proposals are held before any motor or native action runs.
+ use super::*;
+ 
+@@ -204,22 +205,109 @@ pub(super) fn summary(update: &Update) -> String {
+     detail.split_whitespace().collect::<Vec<_>>().join(" ")
+ }
+ 
+-// The frozen observation has no element identity. Require the same focus,
+-// display layout and image, allowing only small per-channel capture noise.
+-// The human pointer can move independently of the target during confirmation.
+-pub(super) fn recheck(before: &Observation, after: &Observation) -> Gate {
+-    const MAX_CHANNEL_DRIFT: u8 = 8;
++/// Where a reviewed action lands on the screen.
++#[derive(Clone, Copy)]
++pub(super) enum Landing {
++    /// Keys, text and launches go to the window in front.
++    Window,
++    Point(NormPoint),
++    /// Still to be found from a description, so nothing on the screen may change.
++    Unknown,
++}
++
++impl Landing {
++    fn of(target: &Target) -> Self {
++        match target {
++            Target::Point(point) => Self::Point(*point),
++            Target::Query(_) => Self::Unknown,
++        }
++    }
++
++    pub(super) fn of_update(update: &Update) -> Self {
++        match update {
++            Update::Ready(Action::Click { target, .. } | Action::Drag { to: target, .. }) => {
++                Self::of(target)
++            }
++            Update::SemanticAction { intent, .. }
++                if !matches!(
++                    intent.to_ascii_lowercase().as_str(),
++                    "clipboard_paste" | "open_url" | "launch_app" | "focus_window"
++                ) =>
++            {
++                Self::Unknown
++            }
++            _ => Self::Window,
++        }
++    }
++
++    pub(super) fn of_goal(goal: &crate::models::MotorGoal) -> Self {
++        use crate::models::MotorGoal;
++        match goal {
++            MotorGoal::Locate { query }
++            | MotorGoal::Click { query, .. }
++            | MotorGoal::Move { query } => Self::of(query),
++            MotorGoal::Drag { to, .. } => Self::of(to),
++            MotorGoal::Scroll { target, .. } => Self::of(target),
++        }
++    }
++}
++
++/// Screens are never perfectly still: a caret blinks, a clock ticks, a spinner turns.
++/// So a confirmed action goes ahead if the same window is in front, that window looks
++/// essentially the same, and the spot being clicked has not changed.
++/// The human pointer can move independently of the target during confirmation.
++pub(super) fn recheck(before: &Observation, after: &Observation, landing: Landing) -> Gate {
++    const MAX_WINDOW_CHANGE: f64 = 0.02;
++    const MAX_TARGET_CHANGE: f64 = 0.10;
++    const TARGET_RADIUS: f64 = 24.;
++    let same_window = match (&before.active_window, &after.active_window) {
++        (Some(a), Some(b)) => {
++            a.id == b.id
++                && a.app == b.app
++                && a.bounds == b.bounds
++                && words(&a.title) == words(&b.title)
++        }
++        (None, None) => true,
++        _ => false,
++    };
++    let size = before.frame.dimensions();
++    let (width, height) = (f64::from(size.0), f64::from(size.1));
++    let window = before
++        .active_window
++        .as_ref()
++        .and_then(|window| window.bounds)
++        .map_or([0., 0., width, height], |window| {
++            let x = width / f64::from(before.bounds.width.max(1));
++            let y = height / f64::from(before.bounds.height.max(1));
++            let left = f64::from(window.x - before.bounds.x) * x;
++            let top = f64::from(window.y - before.bounds.y) * y;
++            [
++                left,
++                top,
++                left + f64::from(window.width) * x,
++                top + f64::from(window.height) * y,
++            ]
++        });
++    let moved = match landing {
++        Landing::Window => false,
++        Landing::Point(p) => {
++            let (x, y) = (p.x * width, p.y * height);
++            let area = [
++                x - TARGET_RADIUS,
++                y - TARGET_RADIUS,
++                x + TARGET_RADIUS,
++                y + TARGET_RADIUS,
++            ];
++            changed(before, after, area) > MAX_TARGET_CHANGE
++        }
++        Landing::Unknown => changed(before, after, [0., 0., width, height]) > 0.,
++    };
+     if before.bounds != after.bounds
+         || before.monitors != after.monitors
+-        || before.active_window != after.active_window
+-        || before.frame.dimensions() != after.frame.dimensions()
+-        || (before.frame != after.frame
+-            && before
+-                .frame
+-                .as_raw()
+-                .iter()
+-                .zip(after.frame.as_raw())
+-                .any(|(a, b)| a.abs_diff(*b) > MAX_CHANNEL_DRIFT))
++        || !same_window
++        || size != after.frame.dimensions()
++        || changed(before, after, window) > MAX_WINDOW_CHANGE
++        || moved
+     {
+         Gate::Block(crate::ui_copy::ERR_DRIFT_CANCELLED.into())
+     } else {
+@@ -227,10 +315,114 @@ pub(super) fn recheck(before: &Observation, after: &Observation) -> Gate {
+     }
+ }
+ 
++/// A title without the symbols that terminals animate in it.
++fn words(title: &str) -> String {
++    title.chars().filter(|c| c.is_alphanumeric()).collect()
++}
++
++/// The share of pixels that differ inside an area, allowing small capture noise.
++fn changed(before: &Observation, after: &Observation, [left, top, right, bottom]: [f64; 4]) -> f64 {
++    const MAX_CHANNEL_DRIFT: u8 = 8;
++    let (width, height) = before.frame.dimensions();
++    let clamp = |value: f64, limit: u32| value.clamp(0., f64::from(limit)) as u32;
++    let (left, right) = (clamp(left, width), clamp(right, width));
++    let (top, bottom) = (clamp(top, height), clamp(bottom, height));
++    let total = u64::from(right.saturating_sub(left)) * u64::from(bottom.saturating_sub(top));
++    if total == 0 {
++        // Nothing to compare is not proof that nothing changed.
++        return if before.frame == after.frame { 0. } else { 1. };
++    }
++    let mut different = 0u64;
++    for y in top..bottom {
++        for x in left..right {
++            let (a, b) = (before.frame.get_pixel(x, y), after.frame.get_pixel(x, y));
++            if a.0
++                .iter()
++                .zip(b.0)
++                .any(|(a, b)| a.abs_diff(b) > MAX_CHANNEL_DRIFT)
++            {
++                different += 1;
++            }
++        }
++    }
++    different as f64 / total as f64
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+ 
++    fn screen(title: &str, paint: impl Fn(u32, u32) -> u8) -> Observation {
++        let bounds = Rect {
++            x: 0,
++            y: 0,
++            width: 400,
++            height: 300,
++        };
++        Observation {
++            observation_id: 1,
++            captured_at: Instant::now(),
++            bounds,
++            frame: std::sync::Arc::new(image::RgbaImage::from_fn(400, 300, |x, y| {
++                image::Rgba([paint(x, y), 0, 0, 255])
++            })),
++            monitors: Vec::new(),
++            active_window: Some(crate::desktop::WindowInfo {
++                id: "1".into(),
++                title: title.into(),
++                app: Some("Mail".into()),
++                bounds: Some(Rect {
++                    x: 100,
++                    y: 50,
++                    width: 200,
++                    height: 200,
++                }),
++            }),
++            pointer: None,
++        }
++    }
++
++    #[test]
++    fn a_confirmed_action_survives_small_changes_but_not_a_changed_target() {
++        let before = screen("Draft", |_, _| 0);
++        let here = Landing::Point(NormPoint { x: 0.5, y: 0.5 });
++        let allows = |after: &Observation, to| recheck(&before, after, to) == Gate::Allow;
++        assert!(!allows(
++            &screen("Draft", |x, y| if x == 5 && y == 5 { 255 } else { 0 }),
++            Landing::Unknown
++        ));
++        assert!(allows(&before, here));
++        // A caret in the window, a clock and a video outside it, a spinner in the title.
++        assert!(allows(
++            &screen("Draft", |x, y| if x == 120 && (60..80).contains(&y) {
++                255
++            } else {
++                0
++            }),
++            here
++        ));
++        assert!(allows(
++            &screen("Draft", |x, _| if x < 90 { 255 } else { 0 }),
++            here
++        ));
++        assert!(allows(&screen("\u{25d0} Draft", |_, _| 0), here));
++        // The button was replaced, a dialog opened, another message came to the front.
++        let button = screen("Draft", |x, y| {
++            if (185..215).contains(&x) && (140..160).contains(&y) {
++                255
++            } else {
++                0
++            }
++        });
++        assert!(allows(&button, Landing::Window));
++        assert!(!allows(&button, here));
++        assert!(!allows(
++            &screen("Draft", |x, _| if x > 150 { 255 } else { 0 }),
++            Landing::Window
++        ));
++        assert!(!allows(&screen("Another", |_, _| 0), here));
++    }
++
+     fn click(x: f64, y: f64, button: MouseButton, count: u8) -> Update {
+         Update::Ready(Action::Click {
+             target: Target::Point(NormPoint { x, y }),
+diff --git a/src/control/mod.rs b/src/control/mod.rs
+index 1c0483b..edac184 100644
+--- a/src/control/mod.rs
++++ b/src/control/mod.rs
+@@ -1,5 +1,6 @@
+ //! The control owner serializes model, HUD and MCP requests for one session.
+ 
++// Modified by the Claude Dive project (2026): a host can answer commands typed into the bar.
+ use std::{sync::Arc, time::Duration};
+ 
+ use serde::{Deserialize, Serialize};
+@@ -169,6 +170,16 @@ pub enum SessionEvent {
+     State(SessionState),
+     Text(String),
+     Error(String),
++    /// Typed into the bar, for a host that answers commands itself.
++    Typed(String),
++}
++
++/// Set to 1 by a host that talks to the user itself. It shows reviews and passes on the
++/// answer, can pause, and is given what is typed into the bar.
++const HOST: &str = "DESKDIVE_HOST_CONFIRM";
++
++pub(crate) fn host_speaks_for_user() -> bool {
++    std::env::var(HOST).is_ok_and(|value| value == "1")
+ }
+ 
+ #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+diff --git a/src/control/owner.rs b/src/control/owner.rs
+index 86285a1..85ea739 100644
+--- a/src/control/owner.rs
++++ b/src/control/owner.rs
+@@ -1,3 +1,4 @@
++// Modified by the Claude Dive project (2026): confirming a review no longer counts as a takeover.
+ //! The only writer of session state. Slow work is polled alongside input and
+ //! HUD events. A second operation cannot start until the first one has drained.
+ use std::collections::VecDeque;
+@@ -23,6 +24,10 @@ use review::Pending;
+ 
+ const MAX_AUDIO_CHUNKS: usize = 512;
+ const MAX_AUDIO_SAMPLES: usize = 24_000 * 60;
++const CONFIRM_KEY_DELAY: Duration = Duration::from_millis(400);
++const HAND_LEAVES: Duration = Duration::from_millis(1_500);
++const HAND_LEAVES_MAX: Duration = Duration::from_secs(4);
++const HAND_STOPS: Duration = Duration::from_millis(300);
+ 
+ type Job = BoxFuture<'static, (Work, Completion)>;
+ 
+@@ -115,6 +120,8 @@ pub(super) struct Owner {
+     shapes: Vec<OverlayShape>,
+     last_escape: Option<Instant>,
+     takeover_until: Option<Instant>,
++    /// When a review was confirmed, and the last time the hand was still moving after it.
++    hand_leaving: Option<(Instant, Instant)>,
+     repeats: gate::RepeatGuard,
+     pending: Option<Pending>,
+     active_command: Option<String>,
+@@ -160,6 +167,7 @@ impl Owner {
+             shapes: Vec::new(),
+             last_escape: None,
+             takeover_until: None,
++            hand_leaving: None,
+             repeats: gate::RepeatGuard::default(),
+             pending: None,
+             active_command: None,
+@@ -343,7 +351,12 @@ impl Owner {
+             }
+             OverlayEvent::SubmitCommand(text) => {
+                 if self.status.state == Editing {
+-                    self.command(text, None).await;
++                    if super::host_speaks_for_user() {
++                        let _ = self.resume().await;
++                        let _ = self.events.send(SessionEvent::Typed(text));
++                    } else {
++                        self.command(text, None).await;
++                    }
+                 }
+             }
+         }
+@@ -353,6 +366,27 @@ impl Owner {
+         if event.source == InputSource::Synthetic {
+             return;
+         }
++        // Plain Return answers the review. Desktops that cannot keep it from the app
++        // behind never report it under this name, so there it still cancels.
++        if self.status.state == Reviewing
++            && let InputKind::Key { key, pressed } = &event.kind
++            && key == crate::desktop::REVIEW_CONFIRM_KEY
++        {
++            // Ignore a Return that was already on its way when the prompt appeared.
++            let seen = self.pending.as_ref().is_some_and(|pending| {
++                pending.prompt.deadline.saturating_duration_since(event.at) + CONFIRM_KEY_DELAY
++                    <= self.config.review_timeout
++            });
++            if *pressed
++                && seen
++                && let Some(id) = self.status.review_id
++            {
++                self.confirm_review(id, Destination::default()).await;
++            }
++            return;
++        }
++        let hand_leaving =
++            matches!(event.kind, InputKind::Motion { .. }) && self.hand_is_leaving(event.at);
+         // Physical events can queue while a local speech interruption drains.
+         let running = self.status.state == Running
+             || (self.status.state == Listening
+@@ -375,7 +409,9 @@ impl Owner {
+             }
+             InputKind::Key { pressed, .. } => pressed,
+             // While reviewing, the user owns the pointer and must reach the Pill.
+-            InputKind::Motion { dx, dy } => running && dx.hypot(dy) > self.config.deadband_px,
++            InputKind::Motion { dx, dy } => {
++                running && !hand_leaving && dx.hypot(dy) > self.config.deadband_px
++            }
+             InputKind::Button {
+                 pressed,
+                 on_overlay,
+@@ -388,6 +424,24 @@ impl Owner {
+         }
+     }
+ 
++    /// The hand that clicked Confirm is still on the mouse. Its movement away is not a
++    /// takeover: all of it for a moment, then for as long as it has not stopped. Clicks,
++    /// scrolling and keys still are.
++    fn hand_is_leaving(&mut self, at: Instant) -> bool {
++        let Some((confirmed, moved)) = &mut self.hand_leaving else {
++            return false;
++        };
++        let since = at.saturating_duration_since(*confirmed);
++        let leaving = since <= HAND_LEAVES
++            || (since <= HAND_LEAVES_MAX && at.saturating_duration_since(*moved) <= HAND_STOPS);
++        if leaving {
++            *moved = at;
++        } else {
++            self.hand_leaving = None;
++        }
++        leaving
++    }
++
+     async fn begin_edit(&mut self) -> Result<(), ControlError> {
+         if self.status.state == Terminated {
+             return Err(ControlError::Blocked(Terminated));
+@@ -417,6 +471,8 @@ impl Owner {
+         self.instant_turn = false;
+         self.audio_queue.clear();
+         self.takeover_until = None;
++        self.hand_leaving = None;
++        crate::desktop::set_review_open(false);
+         self.token.cancel();
+         self.dialogue = None;
+         self.speech = None;
+diff --git a/src/control/owner/review.rs b/src/control/owner/review.rs
+index 5cf6dd2..cf27fab 100644
+--- a/src/control/owner/review.rs
++++ b/src/control/owner/review.rs
+@@ -1,3 +1,4 @@
++// Modified by the Claude Dive project (2026): see owner.rs and gate.rs.
+ use crate::overlay::{HudTarget, ReviewPrompt};
+ 
+ use super::*;
+@@ -55,6 +56,7 @@ impl Owner {
+             tool_id: reply.command_id.take(),
+             withdrawn: false,
+         });
++        crate::desktop::set_review_open(true);
+         let mut scene = self.scene();
+         let mut context = self.hud_context();
+         let mut work = self.work();
+@@ -108,6 +110,12 @@ impl Owner {
+             self.refuse_withdrawn(reply).await;
+             return;
+         }
++        let landing = self
++            .pending
++            .as_ref()
++            .map_or(gate::Landing::Unknown, |pending| {
++                gate::Landing::of_update(&pending.update)
++            });
+         let mut work = self.work();
+         let mut scene = self.scene();
+         scene.pill = PillState::Running;
+@@ -116,7 +124,7 @@ impl Owner {
+             let result = async {
+                 let before = work.last.clone().expect("review has a baseline");
+                 let after = work.capture(work.capture_request.clone()).await?;
+-                let gate = gate::recheck(&before, &after);
++                let gate = gate::recheck(&before, &after, landing);
+                 if gate == Gate::Allow {
+                     work.wait(work.overlay.present_hud(scene, context)).await?;
+                 }
+@@ -143,9 +151,12 @@ impl Owner {
+         }
+         reply.command_id = pending.tool_id;
+         self.status.review_id = None;
++        crate::desktop::set_review_open(false);
+         let result = match result {
+             Ok(Gate::Allow) if Instant::now() < pending.prompt.deadline => {
+                 self.status.state = Running;
++                let now = Instant::now();
++                self.hand_leaving = Some((now, now));
+                 self.execute(pending.update, reply);
+                 return;
+             }
+diff --git a/src/control/work.rs b/src/control/work.rs
+index 2acae27..6c42fea 100644
+--- a/src/control/work.rs
++++ b/src/control/work.rs
+@@ -1,3 +1,4 @@
++// Modified by the Claude Dive project (2026): see gate.rs.
+ //! One in-flight operation. Only the owner polls this future, so cancellation
+ //! never leaves a detached task able to inject input into a later generation.
+ use std::future::Future;
+@@ -144,7 +145,10 @@ impl Work {
+             && before.captured_at.elapsed() >= motion::FRAME_PERIOD
+         {
+             let fresh = self.capture(self.capture_request.clone()).await?;
+-            if reviewed && let Gate::Block(reason) = gate::recheck(before, &fresh) {
++            if reviewed
++                && let Gate::Block(reason) =
++                    gate::recheck(before, &fresh, gate::Landing::of_goal(&goal))
++            {
+                 return Ok(Err(reason));
+             }
+             *before = fresh;
+diff --git a/src/desktop/macos/monitor.rs b/src/desktop/macos/monitor.rs
+index ace1337..d406cd4 100644
+--- a/src/desktop/macos/monitor.rs
++++ b/src/desktop/macos/monitor.rs
+@@ -1,3 +1,4 @@
++// Modified by the Claude Dive project (2026): Return can confirm a review.
+ use super::*;
+ use core_graphics::event::{CGEventTap, CGEventTapOptions, CGEventTapPlacement, CallbackResult};
+ use std::{cell::Cell, ffi::c_void};
+@@ -79,12 +80,71 @@ fn classify(event: &CGEvent, kind: Event, screens: &[Screen]) -> Option<InputEve
+     })
+ }
+ 
++/// Catches a plain Return while a review is open, so it answers the prompt and does not
++/// also press Return in the app behind. The tap exists only for as long as the review.
++fn catch_review_return(tx: tokio::sync::mpsc::Sender<Result<InputEvent, DesktopError>>) {
++    const KEYPAD_ENTER: u16 = 76;
++    while !tx.is_closed() {
++        if !crate::desktop::review_open() {
++            std::thread::sleep(std::time::Duration::from_millis(30));
++            continue;
++        }
++        let _ = CGEventTap::with_enabled(
++            Tap::AnnotatedSession,
++            CGEventTapPlacement::HeadInsertEventTap,
++            CGEventTapOptions::Default,
++            vec![Event::KeyDown, Event::KeyUp],
++            |_, kind, event| {
++                let code = event.get_integer_value_field(Field::KEYBOARD_EVENT_KEYCODE) as u16;
++                let held = Flags::CGEventFlagCommand
++                    | Flags::CGEventFlagControl
++                    | Flags::CGEventFlagAlternate
++                    | Flags::CGEventFlagShift;
++                let ours = event.get_integer_value_field(Field::EVENT_SOURCE_USER_DATA) == marker();
++                if !matches!(kind, Event::KeyDown | Event::KeyUp)
++                    || ours
++                    || !matches!(code, KeyCode::RETURN | KEYPAD_ENTER)
++                    || event.get_flags().intersects(held)
++                    || !crate::desktop::review_open()
++                {
++                    return CallbackResult::Keep;
++                }
++                let sent = tx.try_send(Ok(InputEvent {
++                    at: Instant::now(),
++                    kind: InputKind::Key {
++                        key: crate::desktop::REVIEW_CONFIRM_KEY.into(),
++                        pressed: matches!(kind, Event::KeyDown),
++                    },
++                    source: InputSource::Physical,
++                }));
++                if sent.is_ok() {
++                    CallbackResult::Drop
++                } else {
++                    CallbackResult::Keep
++                }
++            },
++            || {
++                while !tx.is_closed() && crate::desktop::review_open() {
++                    unsafe {
++                        CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.05, 1);
++                    }
++                }
++            },
++        );
++    }
++}
++
+ pub(super) fn events(
+     screens: Arc<RwLock<Vec<Screen>>>,
+ ) -> BoxStream<'static, Result<InputEvent, DesktopError>> {
+     use Event::*;
+     let (tx, rx) = tokio::sync::mpsc::channel(512);
+     let (ready, installed) = std::sync::mpsc::channel();
++    let confirm = tx.clone();
++    // Without this thread Return simply cancels a review, as any other key does.
++    let _ = std::thread::Builder::new()
++        .name("Review Return".into())
++        .spawn(move || catch_review_return(confirm));
+     let result = std::thread::Builder::new()
+         .name("Quartz input".into())
+         .spawn(move || {
+diff --git a/src/desktop/mod.rs b/src/desktop/mod.rs
+index 09bbbf5..6ae3575 100644
+--- a/src/desktop/mod.rs
++++ b/src/desktop/mod.rs
+@@ -1,5 +1,6 @@
+ //! Desktop coordinates refer to the source display, even for downscaled captures.
+ 
++// Modified by the Claude Dive project (2026): Return can confirm a review.
+ use std::sync::Arc;
+ 
+ use futures::{future::BoxFuture, stream::BoxStream};
+@@ -217,6 +218,21 @@ pub enum Primitive {
+     Text(String),
+ }
+ 
++/// Reported for a plain Return pressed during a review, and only by a desktop that has
++/// kept that key press from reaching the app behind the prompt.
++pub const REVIEW_CONFIRM_KEY: &str = "ReviewReturn";
++
++static REVIEW_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++
++pub(crate) fn set_review_open(open: bool) {
++    REVIEW_OPEN.store(open, std::sync::atomic::Ordering::Release);
++}
++
++#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
++pub(crate) fn review_open() -> bool {
++    REVIEW_OPEN.load(std::sync::atomic::Ordering::Acquire)
++}
++
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ pub enum InputSource {
+     Physical,
+diff --git a/src/interactive.rs b/src/interactive.rs
+index 746c6e8..9df24d9 100644
+--- a/src/interactive.rs
++++ b/src/interactive.rs
+@@ -1,3 +1,4 @@
++// Modified by the Claude Dive project (2026): handles the new typed event.
+ use std::io::{self, BufRead, Write};
+ 
+ use deskdive::{
+@@ -80,6 +81,8 @@ pub async fn run(control: &ControlHandle, prompt: Option<String>) -> Result<(),
+                     stdout.flush()?;
+                     writing = true;
+                 }
++                // Only sent when another program answers commands, never to this one.
++                SessionEvent::Typed(_) => {}
+                 SessionEvent::Error(reason) => {
+                     eprintln!("{reason}");
+                     failed = true;
+diff --git a/src/mcp.rs b/src/mcp.rs
+index 96cf296..3d1e683 100644
+--- a/src/mcp.rs
++++ b/src/mcp.rs
+@@ -1,4 +1,6 @@
+ //! Line-delimited JSON-RPC. Only the transport writes to stdout.
++
++// Modified by the Claude Dive project (2026): a host can pass on the user's own approval.
+ use std::collections::VecDeque;
+ 
+ use base64::{Engine, engine::general_purpose::STANDARD};
+@@ -6,12 +8,15 @@ use image::{ExtendedColorType, ImageEncoder, codecs::png::PngEncoder};
+ use serde::{Deserialize, de::DeserializeOwned};
+ use serde_json::{Value, json};
+ use thiserror::Error;
+-use tokio::io::{self, AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
++use tokio::{
++    io::{self, AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader},
++    sync::broadcast,
++};
+ 
+ use crate::{
+     control::{
+         self, Action, ControlError, ControlHandle, ControlStatus, Envelope, ResultMsg,
+-        SessionState, Update,
++        SessionEvent, SessionState, Update,
+     },
+     desktop::{CaptureRequest, Observation},
+     overlay::OverlayShape,
+@@ -41,6 +46,10 @@ enum Packet {
+ }
+ 
+ impl Packet {
++    fn method(&self, method: &str) -> bool {
++        matches!(self, Self::Request(request) if request["method"] == method)
++    }
++
+     fn calls(&self, tool: &str) -> bool {
+         matches!(self, Packet::Request(value)
+             if value["method"] == "tools/call" && value["params"]["name"] == tool)
+@@ -54,6 +63,11 @@ pub async fn serve_rw(
+     mut writer: impl AsyncWrite + Unpin,
+ ) -> Result<(), McpError> {
+     let mut line = Vec::new();
++    let mut typed = if control::host_speaks_for_user() {
++        Some(control.events().await?)
++    } else {
++        None
++    };
+     let mut queued = VecDeque::<Packet>::new();
+     let mut eof = false;
+     loop {
+@@ -61,7 +75,20 @@ pub async fn serve_rw(
+             Some(packet) => packet,
+             None if eof => break,
+             None => {
+-                if reader.read_until(b'\n', &mut line).await? == 0 {
++                // Partly read bytes stay in `line`, so reading can carry on after an event.
++                let read = loop {
++                    tokio::select! {
++                        read = reader.read_until(b'\n', &mut line) => break read?,
++                        text = next_typed(&mut typed) => {
++                            let note = json!({
++                                "jsonrpc":"2.0","method":"deskdive/typed","params":{"text":text}
++                            });
++                            writer.write_all(format!("{note}\n").as_bytes()).await?;
++                            writer.flush().await?;
++                        }
++                    }
++                };
++                if read == 0 {
+                     break;
+                 }
+                 decode(&mut line)
+@@ -78,7 +105,7 @@ pub async fn serve_rw(
+                 read = reader.read_until(b'\n', &mut line), if !eof && queued.len() < 32 => {
+                     if read? == 0 { eof = true; continue; }
+                     let mut next = decode(&mut line);
+-                    if next.calls("session_stop")
++                    if (next.calls("session_stop") || next.method("deskdive/pause"))
+                         && !matches!(control.status().await?.state, SessionState::Paused | SessionState::Terminated | SessionState::Editing)
+                         && !queued.iter().any(|r| r.calls("session_resume")) {
+                         let Some(reply) = frame(&control, next).await else { continue; };
+@@ -98,6 +125,20 @@ pub async fn serve_rw(
+     Ok(())
+ }
+ 
++/// The next command typed into the bar, for a host that has asked for them.
++async fn next_typed(events: &mut Option<broadcast::Receiver<SessionEvent>>) -> String {
++    loop {
++        let Some(receiver) = events else {
++            return std::future::pending().await;
++        };
++        match receiver.recv().await {
++            Ok(SessionEvent::Typed(text)) => return text,
++            Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
++            Err(broadcast::error::RecvError::Closed) => *events = None,
++        }
++    }
++}
++
+ fn decode(line: &mut Vec<u8>) -> Packet {
+     let request = match serde_json::from_slice(line) {
+         Ok(value) => Packet::Request(value),
+@@ -155,6 +196,38 @@ async fn dispatch(control: &ControlHandle, method: &str, params: Value) -> Resul
+         "ping" => Ok(json!({})),
+         "tools/call" => call(control, params).await,
+         "tools/list" => Ok(json!({"tools":tools()})),
++        // Not a tool, so no model is ever offered it. A host that takes approvals from
++        // the user itself, by voice for example, opts in and passes them on here.
++        // Pauses as if the user had taken over. A held action is dropped.
++        "deskdive/pause" if control::host_speaks_for_user() => {
++            let status = control.status().await.map_err(control_error)?;
++            if let Some(review_id) = status.review_id {
++                control
++                    .cancel_review(review_id)
++                    .await
++                    .map_err(control_error)?;
++            } else if !control::blocked(status.state) {
++                let pause = Update::Cancelled("Paused by the user".into());
++                control
++                    .submit(envelope(&status), pause)
++                    .await
++                    .map_err(control_error)?;
++            }
++            Ok(json!(control.status().await.map_err(control_error)?))
++        }
++        "deskdive/confirm" if control::host_speaks_for_user() => {
++            let review_id = params["review_id"]
++                .as_u64()
++                .ok_or_else(|| error(-32602, "Expected review_id"))?;
++            match control
++                .confirm_review(review_id)
++                .await
++                .map_err(control_error)?
++            {
++                ResultMsg::Failed(reason) => Err(error(-32000, reason)),
++                _ => Ok(json!({"status":"confirmed"})),
++            }
++        }
+         _ => Err(error(-32601, "Method not found")),
+     }
+ }
+diff --git a/src/ui_copy.rs b/src/ui_copy.rs
+index 980e717..d6dd111 100644
+--- a/src/ui_copy.rs
++++ b/src/ui_copy.rs
+@@ -1,3 +1,4 @@
++// Modified by the Claude Dive project (2026): the name in the bar.
+ pub const STATUS_READY: &str = "Ready";
+ pub const STATUS_LISTENING: &str = "Listening";
+ pub const STATUS_RUNNING: &str = "Running";
+@@ -9,7 +10,7 @@ pub const BTN_STOP: &str = "Stop";
+ pub const BTN_RESUME: &str = "Resume";
+ pub const BTN_CONFIRM: &str = "Confirm";
+ pub const BTN_CANCEL: &str = "Cancel";
+-pub const PLACEHOLDER_INPUT: &str = "Ask DeskDive to do something...";
++pub const PLACEHOLDER_INPUT: &str = "Ask Claude Dive to do something...";
+ pub const HINT_DOUBLE_ESC: &str = "Double-Esc to stop";
+ pub const FMT_AUTO_CANCEL: &str = "Auto-cancels in {}s";
+ pub const ERR_MISSING_ENV: &str = "Missing environment variable {} for profile '{}'. Set it in your shell or ~/.config/deskdive/env.";
+diff --git a/tests/control_suite.rs b/tests/control_suite.rs
+index efdf10a..0d79c02 100644
+--- a/tests/control_suite.rs
++++ b/tests/control_suite.rs
+@@ -1,3 +1,4 @@
++// Modified by the Claude Dive project (2026): tests for confirming a review.
+ #[path = "control_support.rs"]
+ pub mod support;
+ 
+@@ -514,17 +515,80 @@ async fn review_frees_the_pointer_before_showing_the_prompt_and_requires_the_mat
+     assert_eq!(io.applied.lock().unwrap().len(), 1);
+ }
+ 
++fn review_return() -> InputKind {
++    key(deskdive::desktop::REVIEW_CONFIRM_KEY)
++}
++
++#[tokio::test]
++async fn return_confirms_a_review_once_it_has_been_seen_and_the_next_action_runs() {
++    let io = Arc::new(Harness::default());
++    let control = io.start().await;
++    let id = review(&control, delete()).await;
++    // A Return already on its way when the prompt appeared answers nothing.
++    io.physical(review_return());
++    assert_eq!(control.status().await.unwrap().review_id, Some(id));
++    assert!(io.applied.lock().unwrap().is_empty());
++    tokio::time::sleep(Duration::from_millis(450)).await;
++    io.physical(review_return());
++    until_logged(&io, "apply").await;
++    assert_eq!(control.status().await.unwrap().state, SessionState::Running);
++    let next = Update::Ready(Action::Text("next step".into()));
++    assert!(matches!(
++        submit(&control, next).await.unwrap(),
++        ResultMsg::Executed { .. }
++    ));
++    assert_eq!(io.applied.lock().unwrap().len(), 2);
++}
++
+ #[tokio::test]
+-async fn changing_the_focus_or_target_pixels_blocks_confirm_and_discards_the_proposal() {
+-    for focus_changed in [true, false] {
++async fn the_hand_leaving_confirm_is_not_a_takeover_but_a_click_or_key_is() {
++    for takeover in [
++        InputKind::Button {
++            button: MouseButton::Left,
++            pressed: true,
++            on_overlay: false,
++        },
++        key("a"),
++        InputKind::Scroll { delta: 1 },
++    ] {
+         let io = Arc::new(Harness::default());
+         let control = io.start().await;
+         let id = review(&control, delete()).await;
+-        if focus_changed {
+-            io.window.store(2, Ordering::Relaxed);
+-        } else {
+-            io.pixel.store(255, Ordering::Relaxed);
++        io.hud.push(OverlayEvent::ConfirmClicked(id));
++        until_logged(&io, "apply").await;
++        for _ in 0..5 {
++            io.physical(InputKind::Motion { dx: 60., dy: 40. });
+         }
++        assert_eq!(control.status().await.unwrap().state, SessionState::Running);
++        let next = Update::Ready(Action::Text("next step".into()));
++        assert!(matches!(
++            submit(&control, next).await.unwrap(),
++            ResultMsg::Executed { .. }
++        ));
++        io.physical(takeover);
++        until_state(&control, SessionState::Paused).await;
++    }
++}
++
++#[tokio::test]
++async fn moving_the_mouse_again_after_confirming_is_a_takeover() {
++    let io = Arc::new(Harness::default());
++    let control = io.start().await;
++    let id = review(&control, delete()).await;
++    io.hud.push(OverlayEvent::ConfirmClicked(id));
++    until_logged(&io, "apply").await;
++    tokio::time::sleep(Duration::from_millis(1_900)).await;
++    io.physical(InputKind::Motion { dx: 60., dy: 40. });
++    until_state(&control, SessionState::Paused).await;
++}
++
++#[tokio::test]
++async fn changing_the_focus_blocks_confirm_and_discards_the_proposal() {
++    {
++        let io = Arc::new(Harness::default());
++        let control = io.start().await;
++        let id = review(&control, delete()).await;
++        io.window.store(2, Ordering::Relaxed);
+         let result = control.confirm_review(id).await.unwrap();
+         assert_eq!(result, ResultMsg::Failed(ERR_DRIFT_CANCELLED.into()));
+         let paused = control.status().await.unwrap();
+@@ -536,6 +600,19 @@ async fn changing_the_focus_or_target_pixels_blocks_confirm_and_discards_the_pro
+     }
+ }
+ 
++// Upstream cancelled on any changed pixel, which a blinking caret or a clock is enough
++// for. Larger changes, and any at the target, are covered next to gate::recheck.
++#[tokio::test]
++async fn a_stray_changed_pixel_does_not_cancel_a_confirmed_action() {
++    let io = Arc::new(Harness::default());
++    let control = io.start().await;
++    let id = review(&control, delete()).await;
++    io.pixel.store(255, Ordering::Relaxed);
++    let result = control.confirm_review(id).await.unwrap();
++    assert!(matches!(result, ResultMsg::Executed { .. }));
++    assert_eq!(io.applied.lock().unwrap().len(), 1);
++}
++
+ #[tokio::test(start_paused = true)]
+ async fn timeout_does_not_execute_and_late_confirmation_cannot_revive_review() {
+     let io = Arc::new(Harness::default());
+diff --git a/tests/host_suite.rs b/tests/host_suite.rs
+new file mode 100644
+index 0000000..8daa0de
+--- /dev/null
++++ b/tests/host_suite.rs
+@@ -0,0 +1,109 @@
++// Added by the Claude Dive project (2026).
++//! A host that has opted in can pass on what the user said: confirm, or pause.
++//! In a file of its own because the opt-in is an environment variable.
++#[path = "control_support.rs"]
++pub mod support;
++
++use std::{sync::Arc, time::Duration};
++
++use deskdive::{
++    control::{ControlHandle, SessionState},
++    mcp::serve_rw,
++    overlay::OverlayEvent,
++};
++use serde_json::{Value, json};
++use support::*;
++use tokio::io::{AsyncBufReadExt, BufReader};
++
++async fn ask(control: &ControlHandle, method: &str, params: Value) -> Value {
++    let request = json!({"jsonrpc":"2.0","id":1,"method":method,"params":params});
++    let mut output = Vec::new();
++    serve_rw(
++        control.clone(),
++        format!("{request}\n").as_bytes(),
++        &mut output,
++    )
++    .await
++    .unwrap();
++    serde_json::from_slice(&output).unwrap()
++}
++
++async fn act(control: &ControlHandle, action: Value) -> Value {
++    let params = json!({"name":"desktop_act","arguments":{"action":action}});
++    ask(control, "tools/call", params).await["result"]["structuredContent"].clone()
++}
++
++#[tokio::test]
++async fn the_user_can_confirm_pause_and_carry_on_through_the_host() {
++    // The only test in this process, so nothing else reads the environment.
++    unsafe { std::env::set_var("DESKDIVE_HOST_CONFIRM", "1") };
++    let io = Arc::new(Harness::default());
++    let control = io.start().await;
++    let delete = json!({"key":{"chord":["Delete"]}});
++
++    let held = act(&control, delete.clone()).await;
++    assert_eq!(held["status"], "reviewing");
++    let wrong = held["review_id"].as_u64().unwrap() + 1;
++    let reply = ask(&control, "deskdive/confirm", json!({"review_id":wrong})).await;
++    assert!(reply["error"].is_object());
++    assert!(io.applied.lock().unwrap().is_empty());
++    let reply = ask(
++        &control,
++        "deskdive/confirm",
++        json!({"review_id":held["review_id"]}),
++    )
++    .await;
++    assert_eq!(reply["result"]["status"], "confirmed");
++    assert_eq!(io.applied.lock().unwrap().len(), 1);
++
++    // Pausing while something is running stops the next action until it is resumed.
++    let reply = ask(&control, "deskdive/pause", json!({})).await;
++    assert_eq!(reply["result"]["state"], "paused");
++    assert!(act(&control, json!({"text":"too late"})).await.is_null());
++    assert_eq!(io.applied.lock().unwrap().len(), 1);
++    // Pausing twice is harmless.
++    let reply = ask(&control, "deskdive/pause", json!({})).await;
++    assert_eq!(reply["result"]["state"], "paused");
++    control.resume().await.unwrap();
++    assert_eq!(
++        act(&control, json!({"text":"on we go"})).await["status"],
++        "executed"
++    );
++
++    // What is typed into the bar goes to the host, not to DeskDive's own model.
++    let (client, server) = tokio::io::duplex(4096);
++    let (reader, writer) = tokio::io::split(server);
++    let task = tokio::spawn(serve_rw(control.clone(), BufReader::new(reader), writer));
++    let mut lines = BufReader::new(client).lines();
++    tokio::time::sleep(Duration::from_millis(50)).await;
++    io.hud.push(OverlayEvent::BeginEdit);
++    while control.status().await.unwrap().state != SessionState::Editing {
++        tokio::task::yield_now().await;
++    }
++    io.hud
++        .push(OverlayEvent::SubmitCommand("open Notes".into()));
++    let line = lines.next_line().await.unwrap().unwrap();
++    let note: Value = serde_json::from_str(&line).unwrap();
++    assert_eq!(note["method"], "deskdive/typed");
++    assert_eq!(note["params"]["text"], "open Notes");
++    assert_eq!(control.status().await.unwrap().state, SessionState::Ready);
++    assert!(!io.trace.lock().unwrap().contains(&"brain"));
++    drop(lines);
++    task.await.unwrap().unwrap();
++
++    // Pausing while an action is held drops it.
++    let held = act(&control, delete).await;
++    let reply = ask(&control, "deskdive/pause", json!({})).await;
++    assert_eq!(reply["result"]["state"], "paused");
++    assert!(
++        ask(
++            &control,
++            "deskdive/confirm",
++            json!({"review_id":held["review_id"]})
++        )
++        .await["error"]
++            .is_object()
++    );
++    assert_eq!(io.applied.lock().unwrap().len(), 2);
++    assert_eq!(control.status().await.unwrap().state, SessionState::Paused);
++}
+diff --git a/tests/mcp_suite.rs b/tests/mcp_suite.rs
+index 2bd8fe0..797e064 100644
+--- a/tests/mcp_suite.rs
++++ b/tests/mcp_suite.rs
+@@ -1,3 +1,4 @@
++// Modified by the Claude Dive project (2026): host methods need an opt-in.
+ #[path = "control_support.rs"]
+ pub mod support;
+ 
+@@ -211,6 +212,30 @@ async fn mcp_delete_requires_local_review_no_tool_can_confirm_or_bypass_it() {
+     );
+ }
+ 
++#[tokio::test]
++async fn host_methods_are_unknown_and_unlisted_unless_the_host_opts_in() {
++    let io = Arc::new(Harness::default());
++    let control = io.start().await;
++    let replies = exchange(
++        &control,
++        &[
++            call(
++                1,
++                "desktop_act",
++                json!({"action":{"key":{"chord":["Delete"]}}}),
++            ),
++            json!({"jsonrpc":"2.0","id":2,"method":"deskdive/confirm","params":{"review_id":1}}),
++            json!({"jsonrpc":"2.0","id":3,"method":"deskdive/pause","params":{}}),
++            json!({"jsonrpc":"2.0","id":4,"method":"tools/list","params":{}}),
++        ],
++    )
++    .await;
++    assert_eq!(replies[1]["error"]["code"], -32601);
++    assert_eq!(replies[2]["error"]["code"], -32601);
++    assert!(!replies[3].to_string().contains("deskdive/"));
++    assert!(io.applied.lock().unwrap().is_empty());
++}
++
+ #[tokio::test]
+ async fn malformed_lines_do_not_corrupt_the_following_frame_or_execute_notifications() {
+     let io = Arc::new(Harness::default());
