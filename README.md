@@ -46,8 +46,11 @@ There is no MCP server to set up. Claude Dive starts everything it needs.
 ## Use
 
 ```sh
-claude-dive
+dive
 ```
+
+`claude-dive` does the same thing. If you already have another tool called `dive`, the installer
+leaves it alone and you use `claude-dive`.
 
 When it says it is **listening**, talk. You can also type commands into the same window, or
 click the bar at the top of the screen and type there. All three do the same thing.
@@ -156,6 +159,7 @@ Environment variables: `CLAUDE_DIVE_MODEL` (default `claude-opus-5-5`),
 ## Uninstall
 
 ```sh
+[ -L ~/.local/bin/dive ] && rm ~/.local/bin/dive
 rm -rf ~/.claude-dive ~/.local/bin/claude-dive
 ```
 

@@ -2,7 +2,7 @@
 # Installs Claude Dive on a Mac. It lists what is missing and asks before adding anything.
 #   ./install.sh          ask first
 #   ./install.sh --yes    do not ask
-# Everything goes in ~/.claude-dive, apart from the `claude-dive` command in ~/.local/bin
+# Everything goes in ~/.claude-dive, apart from the `dive` and `claude-dive` commands in ~/.local/bin
 # and the general tools listed below. Run it again to update.
 set -euo pipefail
 
@@ -115,12 +115,23 @@ exec node "$HOME/.claude-dive/app/src/listen.mjs" "$@"
 RUN
 chmod +x "$COMMAND"
 
-cat <<'DONE'
+# `dive` is the short name. Other tools use it too, so one that is not ours is left alone.
+SHORT="$(dirname "$COMMAND")/dive"
+start=dive
+taken="$(command -v dive || true)"
+if [ -n "$taken" ] && ! grep -q claude-dive "$taken"; then
+    start=claude-dive
+    echo "Another tool here is already called dive ($taken), so start this one with claude-dive."
+elif [ ! -e "$SHORT" ]; then
+    ln -s "$COMMAND" "$SHORT"
+fi
+
+cat <<DONE
 
 Claude Dive is installed. Three things only you can do:
 
-  1. Sign in to Claude Code, if you have not: run `claude` once.
-  2. Run `claude-dive`. If it is not found, open a new terminal, or add ~/.local/bin to PATH.
+  1. Sign in to Claude Code, if you have not: run \`claude\` once.
+  2. Run \`$start\`. If it is not found, open a new terminal, or add ~/.local/bin to PATH.
   3. Allow the app you run it from (Terminal, for example) under System Settings >
      Privacy & Security: Microphone, Accessibility, and Screen & System Audio Recording.
      Then quit that app fully and open it again.
