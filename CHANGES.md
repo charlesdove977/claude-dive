@@ -15,6 +15,10 @@ License asks.
 | `src/mcp.rs`, `src/control/mod.rs` | For a host program that opts in: it can pass on the user's own approval or pause, and receives what is typed into the bar. These are not tools, so no model can call them. |
 | `src/interactive.rs` | Handles the new event for typed text. |
 | `src/ui_copy.rs` | The bar says "Ask Claude Dive to do something...". |
+| `src/overlay/bar.rs` (new), `src/overlay/mod.rs` | For a host program that opts in with `DESKDIVE_BAR_FILE`: the Pill can be moved and shown in three sizes, kept in that file. A review, a pause, typing and the stopped state always get the full Pill, and Stop is always shown while an action runs. Includes tests. |
+| `src/overlay/layout.rs`, `src/overlay/render.rs` | The layout carries the size buttons, which are drawn as − and +. |
+| `src/overlay/native.rs` | Applies the chosen size and spot, and handles a press being let go. A press on the Mini dot opens the Pill instead of starting to type. |
+| `src/overlay/macos/appkit.rs` | The Pill follows a drag and reports the press being let go. Presses still act the moment they land, so Stop is never delayed. |
 | `tests/host_suite.rs` (new), `tests/mcp_suite.rs`, `tests/control_suite.rs` | Tests for the above. One test that expected a single changed pixel to cancel now expects the opposite. |
 
 Everything in `src/`, and `install.sh`, is Claude Dive's own code.

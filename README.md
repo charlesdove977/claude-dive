@@ -69,6 +69,20 @@ Try this first:
 | **Confirm action?** | Waiting for your yes. **Confirm** and **Cancel** are in the bar |
 | **Stopped** | You pressed **Stop**, or Escape twice. Say "continue" or give a new command |
 
+**Move it and resize it.** Drag the bar anywhere on the screen. Double-click it to put it back
+under the notch. The **−** and **+** buttons on its right pick one of three sizes:
+
+| Size | What it shows |
+| --- | --- |
+| **Full** | Everything, including the box to type a command |
+| **Compact** | The dot, what it is doing, and **Stop** while it works |
+| **Mini** | Just the dot. Click it to open the bar again |
+
+Where you put it and the size you picked are kept for next time. Whatever size you pick, the
+bar grows on its own when it needs you: it shows **Stop** while it works, and the full bar for
+**Confirm action?**, a pause, or typing. Dragging it while it works counts as taking the mouse,
+so it pauses.
+
 ### Pause and continue
 
 Say **"pause"**, **"stop"** or **"wait"**. The bar changes to Paused. Say **"continue"**,
@@ -158,6 +172,12 @@ Environment variables: `CLAUDE_DIVE_MODEL` (default `claude-opus-5-5`),
 - New or renamed Claude Code tabs may be refused, because it only types into sessions it
   can match by title.
 - Tested on one Mac: an M2 Max on macOS 26.
+
+## Logs
+
+Everything the window shows, each step it tries and each step that is blocked go to
+`~/.claude-dive/log.txt`. If something does not work, that file says why. It starts over once
+it passes 2 MB.
 
 ## Uninstall
 
