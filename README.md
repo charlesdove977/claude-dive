@@ -85,8 +85,11 @@ Two things wait for you:
 2. **Text for one of your Claude Code sessions.** It is typed into the box but not sent, and
    shown to you in the Claude Dive window.
 
-Say **"yes"**, **"send it"**, **"confirm"** or **"do it"**. For a risky step you can also click
-**Confirm** or press Return. It then carries on with the remaining steps by itself.
+Say **"yes"**, **"confirm"**, **"I confirm"**, **"it's fine"**, **"sounds good"**, **"send it"**,
+**"go for it"** or **"do it"**. Most plain ways of saying yes work. Anything with "no", "not",
+"don't", "wait" or a change in it is not a yes, and neither is a question like "is that ok?".
+For a risky step you can also click **Confirm** or press Return. It then carries on with the
+remaining steps by itself.
 
 To say no, click **Cancel** for a risky step, or say **"clear it"** for text.
 
